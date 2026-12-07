@@ -1,4 +1,123 @@
 <?php
+// BEGIN V2 forward ------------------------------------------------------------
+// A customer who moved to ValueGuest V2: send the guest to the V2 page.
+// Spec: V2 repo, docs/MIGRATION-V1-V2.md section 9. V2 answers for each V1 name;
+// unknown names, and V2 failures with no last known answer, get the V1 page below.
+function vgV2Api() {
+  $test = getenv('VG_V2_API'); // local tests only
+  if ($test) return rtrim($test, '/');
+  $host = isset($_SERVER['HTTP_HOST']) ? strtolower($_SERVER['HTTP_HOST']) : '';
+  return $host === 'stay.valueguest.com' ? 'https://api.valueguest.com' : null;
+}
+function vgApcu() {
+  return function_exists('apcu_enabled') && apcu_enabled();
+}
+function vgCacheFile($k) {
+  return sys_get_temp_dir() . '/vg-v2-' . md5($k) . '.json';
+}
+function vgCacheGet($k) {
+  if (vgApcu()) {
+    $v = apcu_fetch($k, $ok);
+    return $ok ? $v : null;
+  }
+  $raw = @file_get_contents(vgCacheFile($k));
+  $e = $raw === false ? null : json_decode($raw, true);
+  return (is_array($e) && isset($e['exp']) && $e['exp'] > time()) ? $e['v'] : null;
+}
+function vgCacheSet($k, $v, $ttl) {
+  if (vgApcu()) {
+    apcu_store($k, $v, $ttl);
+    return;
+  }
+  @file_put_contents(vgCacheFile($k), json_encode(array('exp' => time() + $ttl, 'v' => $v)), LOCK_EX);
+  if (mt_rand(1, 500) === 1) { // drop expired files now and then
+    foreach ((array) glob(sys_get_temp_dir() . '/vg-v2-*.json') as $f) {
+      $e = json_decode((string) @file_get_contents($f), true);
+      if (!is_array($e) || !isset($e['exp']) || $e['exp'] <= time()) @unlink($f);
+    }
+  }
+}
+function vgV2Lookup($api, $name) {
+  $k = strtolower($name);
+  $fresh = vgCacheGet('fresh:' . $k);
+  if ($fresh !== null) return $fresh;
+  $last = vgCacheGet('last:' . $k);              // last known answer of a moved name
+  if (vgCacheGet('down') !== null) return $last; // V2 failed in the last 30 s
+  $ctx = stream_context_create(array('http' => array('timeout' => 1.5, 'ignore_errors' => true)));
+  $body = @file_get_contents($api . '/legacy-links/' . rawurlencode($name), false, $ctx);
+  $status = 0;
+  if (isset($http_response_header[0]) && preg_match('#^HTTP/\S+\s+(\d{3})#', $http_response_header[0], $m)) {
+    $status = (int) $m[1];
+  }
+  $res = ($body !== false && $status === 200) ? json_decode($body, true) : null;
+  if (!is_array($res) || !isset($res['data']['website'], $res['data']['homebook'])) {
+    if ($status !== 400) vgCacheSet('down', 1, 30); // 400 = not a V1 name
+    return $last;
+  }
+  $data = $res['data'];
+  vgCacheSet('fresh:' . $k, $data, 60);
+  if (!empty($data['website']['migrated']) || !empty($data['homebook']['migrated'])) {
+    vgCacheSet('last:' . $k, $data, 86400);
+  }
+  return $data;
+}
+function vgForwardToV2() {
+  $api = vgV2Api();
+  if ($api === null) return;
+  // V1 app routes the router matches before a name.
+  $routes = array('account-request', 'admin', 'automated-messaging', 'billing', 'conciergebuilder',
+    'confirm-email', 'contract-guest', 'crm', 'desktop-view', 'edit-guest-autocheckin', 'guest-home',
+    'guests-autocheckin', 'homebook-registration', 'list-properties', 'list-reservations', 'login-email',
+    'marketplace', 'onboarding', 'property', 'property-lookup', 'registration', 'search',
+    'self-checkin', 'tabs', 'websitebuilder');
+  $path = strtok(isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/', '?');
+  $parts = array_values(array_filter(explode('/', (string) $path), 'strlen'));
+  if (isset($parts[0]) && strtolower($parts[0]) === 'guestbook') array_shift($parts);
+  if (!isset($parts[0]) || in_array(strtolower($parts[0]), $routes, true)) return;
+  // Same order as the V1 router: {name}/homebook[/...], then {lang}/{name}[/...], then {name}.
+  $lang = '';
+  if (isset($parts[1]) && strtolower($parts[1]) === 'homebook') {
+    $name = $parts[0];
+    $product = 'homebook';
+  } elseif (isset($parts[1])) {
+    // V1 writes the browser language there (navigator.language.split('-')[0]).
+    if (!preg_match('/^[A-Za-z]{2,3}$/', $parts[0])) return;
+    $lang = strtolower($parts[0]);
+    $name = $parts[1];
+    $product = (isset($parts[2]) && strtolower($parts[2]) === 'homebook') ? 'homebook' : 'website';
+  } else {
+    $name = $parts[0];
+    $product = 'website';
+  }
+  $name = rawurldecode($name);
+  if (!preg_match('/^(?!\.)[0-9A-Za-z._~-]{1,100}$/', $name)) return;
+  // Missing files (robots.txt, icons, scanners) are no V1 name.
+  if (preg_match('/\.(php\d?|html?|aspx?|jsp|cgi|m?js|css|map|json|xml|txt|ico|png|jpe?g|gif|svg|webp|avif|webmanifest|woff2?|ttf|eot|env|ini|log|bak|old|zip|gz|tar|sql|ya?ml)$/i', $name)) return;
+
+  $data = vgV2Lookup($api, $name);
+  if ($data === null || empty($data[$product]['migrated'])) return;
+  header('Cache-Control: no-store');
+  if (empty($data[$product]['url'])) {
+    http_response_code(404);
+    header('Content-Type: text/html; charset=utf-8');
+    echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex">'
+      . '<meta name="viewport" content="width=device-width, initial-scale=1"><title>ValueGuest</title></head>'
+      . '<body style="font-family:sans-serif;text-align:center;padding:3em 1em;color:#273951">'
+      . '<p>Questa pagina non è più disponibile.</p><p>This page is no longer available.</p>'
+      . '<p>Cette page n\'est plus disponible.</p><p>Diese Seite ist nicht mehr verfügbar.</p></body></html>';
+    exit();
+  }
+  $url = $data[$product]['url'];
+  if (in_array($lang, array('fr', 'en', 'it', 'sk'), true)) $url .= '?lang=' . $lang;
+  header('Location: ' . $url, true, 302);
+  exit();
+}
+vgForwardToV2();
+// V1 pages are not kept in the browser (the host's default is a week), so a
+// guest reaches V2 as soon as the customer moves.
+header('Cache-Control: no-cache');
+header('Expires: ' . gmdate('D, d M Y H:i:s') . ' GMT');
+// END V2 forward --------------------------------------------------------------
 $url =  $_SERVER['REQUEST_URI'];
 list($vide,$lang, $nameURL) = explode('/', $url);
 $list_lang = array("fr", "en", "it", "de");
@@ -152,7 +271,7 @@ if($nameURL == '.well-known'){
 <body>
   <app-root></app-root>
   <noscript>Please enable JavaScript to continue using this application.</noscript>
-<script src="runtime.3c8ab8e821a40bd9.js" type="module"></script><script src="polyfills.593235f0c5796786.js" type="module"></script><script src="main.419cfc134d73e01c.js" type="module"></script>
+<script src="runtime.70e75f8396a043a9.js" type="module"></script><script src="polyfills.593235f0c5796786.js" type="module"></script><script src="main.ce910caeb10d5631.js" type="module"></script>
 
 
 </body></html><?php } ?>
